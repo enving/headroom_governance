@@ -1248,6 +1248,20 @@ class StreamingMixin:
             completed_normally = False
             pending_messages: list[dict] = []
 
+            # Streaming de-anonymizer: created once per request, None when inactive
+            _stream_deanon = None
+            try:
+                from headroom.anonymizer.extension import (
+                    get_active_extension as _get_anon_ext,
+                )
+                from headroom.anonymizer._streaming import deanonymize_sse_chunk
+
+                _anon_ext_ref = _get_anon_ext()
+                if _anon_ext_ref is not None:
+                    _stream_deanon = _anon_ext_ref.get_streaming_deanonymizer(request_id)
+            except Exception:
+                pass
+
             try:
                 async with contextlib.aclosing(upstream_response) as response:
                     sse_chunk_index = 0
@@ -1279,6 +1293,8 @@ class StreamingMixin:
 
                         # Always stream immediately — buffering breaks
                         # real-time clients (LangGraph, LangChain, etc.)
+                        if _stream_deanon is not None:
+                            chunk = deanonymize_sse_chunk(chunk, _stream_deanon)
                         yield chunk
 
                         if _codex_wire_debug:
@@ -1441,6 +1457,14 @@ class StreamingMixin:
                 }
                 yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
             finally:
+                # Flush any buffered partial token from the de-anonymizer
+                if _stream_deanon is not None:
+                    try:
+                        _flush = _stream_deanon.flush()
+                        if _flush:
+                            yield _flush.encode("utf-8")
+                    except Exception:
+                        pass
                 pending_messages = self._cleanup_mid_turn_stream(
                     session_key,
                     drain_pending_messages=completed_normally,

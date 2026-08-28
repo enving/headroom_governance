@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN pip install uv --no-cache-dir
+
+# Install from PyPI — pinned to match the source version (no Rust compilation required)
+RUN uv pip install --system "headroom-ai[proxy,mcp]==0.29.0"
+
+# Copy our extended Python source and overwrite the installed package
+COPY headroom/ /tmp/headroom_src/
+RUN python3 -c "import headroom, os, shutil; dest=os.path.dirname(headroom.__file__); shutil.copytree('/tmp/headroom_src', dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns('*.so', '*.pyd', '*.dylib', '__pycache__', '*.pyc')); print('Patched:', dest)"
+
+RUN mkdir -p /data
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8787/health', timeout=4)" || exit 1
+
+CMD ["headroom", "proxy", "--port", "8787", "--host", "0.0.0.0"]

@@ -650,6 +650,20 @@ class HeadroomProxy(
         probe_recorder = probe_recorder_from_env()
         if probe_recorder is not None:
             pipeline_extensions.append(probe_recorder)
+        # Auto-load anonymizer extension when HEADROOM_ANON=1
+        try:
+            from headroom.anonymizer._config import AnonymizerConfig as _AnonConfig
+            _anon_cfg = _AnonConfig.from_env()
+            if _anon_cfg.enabled:
+                from headroom.anonymizer.extension import AnonymizerExtension as _AnonExt
+                pipeline_extensions.append(_AnonExt(_anon_cfg))
+                logger.info(
+                    "Anonymizer: ENABLED (patterns=%s, NER=%s)",
+                    _anon_cfg.patterns,
+                    _anon_cfg.ner_backend,
+                )
+        except Exception as _anon_exc:
+            logger.warning("Anonymizer extension failed to load: %s", _anon_exc)
         self.pipeline_extensions = PipelineExtensionManager(
             hooks=config.hooks,
             extensions=pipeline_extensions,
@@ -2857,6 +2871,160 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             content={"applied": applied, "runtime_env": runtime_env.effective_runtime_env()},
         )
 
+    # -------------------------------------------------------------------------
+    # Anonymizer config endpoints
+    # -------------------------------------------------------------------------
+
+    def _check_api_key(request: Request) -> None:
+        """Validate API key if HEADROOM_API_KEY is set. No-op if unset."""
+        import os as _os
+        required = _os.environ.get("HEADROOM_API_KEY", "")
+        if not required:
+            return
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and auth[7:] == required:
+            return
+        if request.headers.get("X-API-Key", "") == required:
+            return
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    @app.get("/admin/anon/config", dependencies=[Depends(_require_loopback)])
+    async def admin_get_anon_config():
+        """Get current anonymizer runtime configuration."""
+        try:
+            from headroom.anonymizer._config import AnonymizerConfig, ENABLED_PATTERNS_DEFAULT
+            from headroom.anonymizer.extension import get_runtime_config, get_anonymizer_stats
+            overrides = get_runtime_config()
+            base = AnonymizerConfig.from_env()
+            return {
+                "enabled": overrides.get("enabled", base.enabled),
+                "patterns": overrides.get("patterns", base.patterns),
+                "all_available_patterns": list(ENABLED_PATTERNS_DEFAULT),
+                "ner_backend": overrides.get("ner_backend", base.ner_backend),
+                "ollama_model": overrides.get("ollama_model", base.ollama_model),
+                "ollama_url": overrides.get("ollama_url", base.ollama_url),
+                "spacy_model": overrides.get("spacy_model", base.spacy_model),
+                "custom_patterns": overrides.get("custom_patterns", base.custom_patterns),
+                "stats": get_anonymizer_stats(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/admin/anon/config", dependencies=[Depends(_require_loopback)])
+    async def admin_update_anon_config(request: Request):
+        """Update anonymizer runtime configuration without restart."""
+        try:
+            from headroom.anonymizer.extension import update_runtime_config
+            body = await request.json()
+            allowed = {"enabled", "patterns", "ner_backend", "ollama_model", "ollama_url", "spacy_model", "custom_patterns"}
+            updates = {k: v for k, v in body.items() if k in allowed}
+            update_runtime_config(updates)
+            logger.info("anonymizer runtime config updated: %s", sorted(updates.keys()))
+            return {"status": "ok", "updated": sorted(updates.keys())}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    # Public API — accessible from external apps (optional API key via HEADROOM_API_KEY)
+    @app.get("/api/v1/anon/config")
+    async def public_get_anon_config(request: Request):
+        """Public API: read current anonymizer config."""
+        _check_api_key(request)
+        try:
+            from headroom.anonymizer._config import AnonymizerConfig, ENABLED_PATTERNS_DEFAULT
+            from headroom.anonymizer.extension import get_runtime_config
+            overrides = get_runtime_config()
+            base = AnonymizerConfig.from_env()
+            return {
+                "enabled": overrides.get("enabled", base.enabled),
+                "patterns": overrides.get("patterns", base.patterns),
+                "available_patterns": list(ENABLED_PATTERNS_DEFAULT),
+                "ner_backend": overrides.get("ner_backend", base.ner_backend),
+                "ollama_model": overrides.get("ollama_model", base.ollama_model),
+                "ollama_url": overrides.get("ollama_url", base.ollama_url),
+                "ollama_system_prompt": overrides.get("ollama_system_prompt", base.ollama_system_prompt),
+                "spacy_model": overrides.get("spacy_model", base.spacy_model),
+                "custom_patterns": overrides.get("custom_patterns", base.custom_patterns),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/v1/anon/config")
+    async def public_update_anon_config(request: Request):
+        """Public API: update patterns and custom patterns.
+
+        Set HEADROOM_API_KEY env var to require authentication.
+        Pass the key as 'Authorization: Bearer <key>' or 'X-API-Key: <key>'.
+        """
+        _check_api_key(request)
+        try:
+            from headroom.anonymizer.extension import update_runtime_config
+            body = await request.json()
+            allowed = {"enabled", "patterns", "custom_patterns", "ner_backend", "ollama_model", "ollama_url", "ollama_system_prompt", "spacy_model"}
+            updates = {k: v for k, v in body.items() if k in allowed}
+            update_runtime_config(updates)
+            return {"status": "ok", "updated": sorted(updates.keys())}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.post("/api/v1/anon/test")
+    async def public_test_anonymization(request: Request):
+        """Public API: dry-run anonymization on a text snippet.
+
+        Returns the anonymized text and detected entity types without
+        sending anything to an LLM.
+        """
+        _check_api_key(request)
+        try:
+            from headroom.anonymizer._config import AnonymizerConfig
+            from headroom.anonymizer._engine import anonymize_text
+            from headroom.anonymizer.extension import get_runtime_config
+            body = await request.json()
+            text = body.get("text", "")
+            overrides = get_runtime_config()
+            base = AnonymizerConfig.from_env()
+            ner_backend = overrides.get("ner_backend", base.ner_backend)
+            cfg = AnonymizerConfig(
+                enabled=True,
+                patterns=overrides.get("patterns", base.patterns),
+                custom_patterns=overrides.get("custom_patterns", base.custom_patterns),
+                placeholder_format=base.placeholder_format,
+                ner_backend=ner_backend,
+                spacy_model=overrides.get("spacy_model", base.spacy_model),
+                ollama_model=overrides.get("ollama_model", base.ollama_model),
+                ollama_url=overrides.get("ollama_url", base.ollama_url),
+                ollama_system_prompt=overrides.get("ollama_system_prompt", base.ollama_system_prompt),
+            )
+            ner_spans = None
+            ner_error = None
+            if ner_backend == "spacy":
+                try:
+                    from headroom.anonymizer._ner import spacy_ner_spans
+                    ner_spans = spacy_ner_spans(text, cfg.spacy_model)
+                except Exception as exc:
+                    ner_error = f"spaCy: {exc}"
+            elif ner_backend == "ollama":
+                try:
+                    from headroom.anonymizer._ner import ollama_ner_spans
+                    ner_spans = ollama_ner_spans(text, cfg.ollama_model, cfg.ollama_url, cfg.ollama_system_prompt)
+                except Exception as exc:
+                    ner_error = f"Ollama: {exc}"
+            mapping: dict = {}
+            counters: dict = {}
+            result = anonymize_text(text, mapping, counters, cfg, ner_spans)
+            response: dict = {
+                "original": text,
+                "anonymized": result,
+                "entities_found": len(mapping),
+                "entity_types": list(counters.keys()),
+                "mapping_preview": {k: v for k, v in list(mapping.items())[:5]},
+                "ner_backend": ner_backend,
+            }
+            if ner_error:
+                response["ner_error"] = ner_error
+            return response
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
     @app.get("/dashboard", response_class=HTMLResponse)
     async def dashboard():
         """Serve the Headroom dashboard UI."""
@@ -2898,6 +3066,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             "request_logs": recent_request_logs[-10:],
             "recent_requests": dashboard_recent_requests,
         }
+
+    def _get_anonymizer_stats_safe() -> dict | None:
+        try:
+            from headroom.anonymizer.extension import get_anonymizer_stats
+            return get_anonymizer_stats()
+        except Exception:
+            return None
 
     async def _build_stats_payload() -> dict[str, Any]:
         """Build the full `/stats` response payload.
@@ -3395,6 +3570,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             "log_full_messages": proxy.config.log_full_messages if proxy else False,
             **get_quota_registry().get_all_stats(),
             "throughput": throughput,
+            "anonymizer": _get_anonymizer_stats_safe(),
         }
 
     def _dashboard_config_payload() -> dict[str, Any]:
@@ -3495,6 +3671,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         async with _stats_snapshot_lock:
             _stats_snapshot["value"] = None
             _stats_snapshot["expires_at"] = 0.0
+        try:
+            from headroom.anonymizer.extension import reset_anonymizer_stats
+            reset_anonymizer_stats()
+        except Exception:
+            pass
         return JSONResponse(status_code=200, content={"status": "reset"})
 
     @app.get("/stats-history")

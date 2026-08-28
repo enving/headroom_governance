@@ -325,6 +325,237 @@
             </div>
         </div>
 
+        <!-- PII Anonymizer stats — shown only when anonymizer is active -->
+        <!-- PII Anonymization — always shown when anonymizer key present, configurable inline -->
+        <template x-if="stats.anonymizer !== undefined">
+            <div class="bg-surface rounded-lg border border-violet-500/30 p-4 mb-6"
+                 x-data="{
+                     anonCfg: null,
+                     showCfg: false,
+                     newPatName: '',
+                     newPatRegex: '',
+                     nerTestResult: null,
+                     nerTesting: false,
+                     async loadCfg() {
+                         try {
+                             const r = await fetch('/api/v1/anon/config');
+                             if (r.ok) {
+                                 const d = await r.json();
+                                 // normalise key name (admin uses all_available_patterns, public uses available_patterns)
+                                 if (!d.all_available_patterns) d.all_available_patterns = d.available_patterns || [];
+                                 this.anonCfg = d;
+                             }
+                         } catch(e) {}
+                     },
+                     async patch(updates) {
+                         try {
+                             await fetch('/api/v1/anon/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(updates)});
+                             await this.loadCfg();
+                         } catch(e) {}
+                     },
+                     async togglePat(p) {
+                         const cur = this.anonCfg?.patterns || [];
+                         this.patch({patterns: cur.includes(p) ? cur.filter(x=>x!==p) : [...cur, p]});
+                     },
+                     async addCustom() {
+                         if (!this.newPatName || !this.newPatRegex) return;
+                         const cur = this.anonCfg?.custom_patterns || [];
+                         await this.patch({custom_patterns: [...cur, {name: this.newPatName.toUpperCase(), pattern: this.newPatRegex}]});
+                         this.newPatName = ''; this.newPatRegex = '';
+                     },
+                     async removeCustom(idx) {
+                         const cur = [...(this.anonCfg?.custom_patterns || [])];
+                         cur.splice(idx, 1);
+                         await this.patch({custom_patterns: cur});
+                     },
+                     async testNer() {
+                         this.nerTesting = true; this.nerTestResult = null;
+                         try {
+                             const r = await fetch('/api/v1/anon/test', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text: 'Mein Name ist Johann Müller, ich arbeite bei der Allianz AG in München.'})});
+                             if (r.ok) { const d = await r.json(); this.nerTestResult = d; }
+                         } catch(e) { this.nerTestResult = {error: String(e)}; }
+                         this.nerTesting = false;
+                     }
+                 }"
+                 x-init="loadCfg()">
+
+                <!-- Header row -->
+                <div class="flex items-center justify-between mb-3">
+                    <div class="flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" class="w-4 h-4 text-violet-400 shrink-0">
+                            <path fill-rule="evenodd" d="M8 1a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7ZM4.5 4.5a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0ZM2 13.5a6 6 0 0 1 12 0v.5H2v-.5Z" clip-rule="evenodd"/>
+                        </svg>
+                        <span class="text-sm font-medium text-violet-300">PII Anonymization</span>
+                        <span class="text-xs text-violet-500 border border-violet-500/40 rounded-full px-2 py-0.5">Enterprise</span>
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <span class="text-xs text-gray-500">Real data never leaves this proxy</span>
+                        <button @click="showCfg = !showCfg; if(showCfg && !anonCfg) loadCfg()"
+                                class="text-xs px-2.5 py-1 rounded border border-border text-gray-400 hover:text-gray-200 hover:border-violet-500/50 transition-colors"
+                                x-text="showCfg ? '↑ Hide config' : '⚙ Configure'"></button>
+                    </div>
+                </div>
+
+                <!-- Stats grid -->
+                <div class="grid grid-cols-3 gap-4">
+                    <div>
+                        <div class="text-xs text-gray-500 uppercase tracking-wide mb-1">Prompts anonymized</div>
+                        <div class="text-2xl font-light tabular-nums text-violet-400" x-text="formatNumber(stats.anonymizer?.requests_anonymized || 0)"></div>
+                        <div class="text-xs text-gray-500 mt-1">contained PII</div>
+                    </div>
+                    <div>
+                        <div class="text-xs text-gray-500 uppercase tracking-wide mb-1">Prompts cleared</div>
+                        <div class="text-2xl font-light tabular-nums text-emerald-400" x-text="formatNumber(stats.anonymizer?.requests_cleared || 0)"></div>
+                        <div class="text-xs text-gray-500 mt-1">no PII found</div>
+                    </div>
+                    <div>
+                        <div class="text-xs text-gray-500 uppercase tracking-wide mb-1">Entities replaced</div>
+                        <div class="text-2xl font-light tabular-nums text-gray-300" x-text="formatNumber(stats.anonymizer?.total_entities_replaced || 0)"></div>
+                        <div class="text-xs text-gray-500 mt-1">total substitutions</div>
+                    </div>
+                </div>
+
+                <!-- Entity type badges -->
+                <template x-if="stats.anonymizer?.entity_type_counts && Object.keys(stats.anonymizer.entity_type_counts).length > 0">
+                    <div class="mt-3 flex flex-wrap gap-2">
+                        <template x-for="[type, count] in Object.entries(stats.anonymizer.entity_type_counts)" :key="type">
+                            <span class="text-xs border border-violet-500/30 bg-violet-500/10 text-violet-300 rounded px-2 py-0.5"
+                                  x-text="type + ': ' + count"></span>
+                        </template>
+                    </div>
+                </template>
+
+                <!-- Config panel -->
+                <div x-show="showCfg && anonCfg" x-transition class="mt-4 pt-4 border-t border-border space-y-4">
+
+                    <!-- Pattern toggles -->
+                    <div>
+                        <div class="text-xs text-gray-400 uppercase tracking-wide mb-2">Active patterns</div>
+                        <div class="flex flex-wrap gap-2">
+                            <template x-for="p in (anonCfg?.all_available_patterns || [])">
+                                <button @click="togglePat(p)"
+                                    :class="(anonCfg?.patterns||[]).includes(p)
+                                        ? 'bg-violet-500/20 border-violet-500/60 text-violet-200'
+                                        : 'bg-surface border-border text-gray-500 hover:border-violet-500/40'"
+                                    class="px-2.5 py-1 rounded-full border text-xs font-mono transition-colors"
+                                    x-text="p.replace('_',' ').toUpperCase()">
+                                </button>
+                            </template>
+                        </div>
+                    </div>
+
+                    <!-- NER backend -->
+                    <div>
+                        <div class="text-xs text-gray-400 uppercase tracking-wide mb-1">NER backend <span class="normal-case text-gray-600 ml-1">(Personen, Orte, Organisationen erkennen)</span></div>
+                        <div class="text-xs text-gray-600 mb-2">Ergänzt die Regex-Pattern um KI-basierte Erkennung unstrukturierter Entities</div>
+                        <div class="flex gap-2 mb-3">
+                            <template x-for="b in ['none','spacy','ollama']">
+                                <button @click="patch({ner_backend: b}); nerTestResult = null"
+                                    :class="anonCfg?.ner_backend === b
+                                        ? 'bg-violet-500/20 border-violet-500/60 text-violet-200'
+                                        : 'bg-surface border-border text-gray-500 hover:border-violet-500/40'"
+                                    class="px-3 py-1 rounded border text-xs transition-colors"
+                                    x-text="b === 'none' ? 'Aus' : b">
+                                </button>
+                            </template>
+                            <button @click="testNer()" :disabled="nerTesting"
+                                class="ml-auto px-3 py-1 rounded border border-border text-xs text-gray-500 hover:text-gray-200 hover:border-violet-500/40 transition-colors disabled:opacity-40"
+                                x-text="nerTesting ? 'Teste…' : '▶ Testen'">
+                            </button>
+                        </div>
+
+                        <!-- NER status indicator -->
+                        <div x-show="anonCfg?.ner_backend === 'none'" class="text-xs text-gray-600 mb-2">
+                            Nur Regex aktiv — Namen, Firmen und Orte werden nicht erkannt.
+                        </div>
+                        <div x-show="anonCfg?.ner_backend === 'spacy'" class="text-xs text-emerald-600 mb-2">
+                            ✓ spaCy aktiv — erkennt Personen, Orte, Organisationen lokal (&lt;10 ms). Muss im Container installiert sein.
+                        </div>
+                        <div x-show="anonCfg?.ner_backend === 'ollama'" class="text-xs text-amber-600 mb-2">
+                            ⚡ Ollama aktiv — sendet Text an das lokale LLM zur Erkennung (+200–800 ms). Ollama muss laufen.
+                        </div>
+
+                        <!-- Test result -->
+                        <div x-show="nerTestResult" class="bg-card-alt border border-border rounded p-2 text-xs mb-3">
+                            <div class="text-gray-500 mb-1">Testtext: <span class="italic">„Mein Name ist Johann Müller, ich arbeite bei der Allianz AG in München."</span></div>
+                            <div x-show="nerTestResult?.error" class="text-red-400" x-text="nerTestResult?.error"></div>
+                            <div x-show="!nerTestResult?.error">
+                                <div><span class="text-gray-400">Anonymisiert: </span><span class="text-violet-300 font-mono" x-text="nerTestResult?.anonymized"></span></div>
+                                <div class="mt-1 flex gap-3">
+                                    <span class="text-gray-500">Entities: <span class="text-gray-300" x-text="nerTestResult?.entities_found"></span></span>
+                                    <span class="text-gray-500">Typen: <span class="text-gray-300" x-text="(nerTestResult?.entity_types || []).join(', ') || '—'"></span></span>
+                                </div>
+                                <div x-show="nerTestResult?.ner_error" class="text-amber-500 mt-1">NER-Fehler: <span x-text="nerTestResult?.ner_error"></span></div>
+                            </div>
+                        </div>
+
+                        <!-- spaCy model -->
+                        <div x-show="anonCfg?.ner_backend === 'spacy'" class="flex items-center gap-2 mb-2">
+                            <span class="text-xs text-gray-500 w-16">Model:</span>
+                            <input type="text" :value="anonCfg?.spacy_model || 'de_core_news_sm'"
+                                @change="patch({spacy_model: $event.target.value})"
+                                class="bg-card-alt border border-border rounded px-2 py-1 text-xs text-gray-300 w-48 font-mono">
+                            <span class="text-xs text-gray-600">de_core_news_sm (DE) · en_core_web_sm (EN)</span>
+                        </div>
+
+                        <!-- Ollama settings -->
+                        <div x-show="anonCfg?.ner_backend === 'ollama'" class="space-y-2">
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs text-gray-500 w-16">Model:</span>
+                                <input type="text" :value="anonCfg?.ollama_model || 'llama3.2:3b'"
+                                    @change="patch({ollama_model: $event.target.value})"
+                                    class="bg-card-alt border border-border rounded px-2 py-1 text-xs text-gray-300 w-44 font-mono">
+                                <span class="text-xs text-gray-500 w-8">URL:</span>
+                                <input type="text" :value="anonCfg?.ollama_url || 'http://localhost:11434'"
+                                    @change="patch({ollama_url: $event.target.value})"
+                                    class="bg-card-alt border border-border rounded px-2 py-1 text-xs text-gray-300 flex-1 font-mono">
+                            </div>
+                            <div>
+                                <div class="text-xs text-gray-500 mb-1">System-Prompt <span class="text-gray-600">(leer = Standard)</span></div>
+                                <textarea
+                                    :value="anonCfg?.ollama_system_prompt || ''"
+                                    @change="patch({ollama_system_prompt: $event.target.value})"
+                                    placeholder="Standard: You extract PII from text. Return ONLY a JSON array…"
+                                    rows="3"
+                                    class="w-full bg-card-alt border border-border rounded px-2 py-1.5 text-xs text-gray-300 font-mono resize-y">
+                                </textarea>
+                                <div class="text-xs text-gray-600 mt-1">Muss JSON-Array zurückgeben: <span class="font-mono">[{"text": "...", "type": "PERSON|ORG|LOCATION|..."}]</span></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Custom patterns -->
+                    <div>
+                        <div class="text-xs text-gray-400 uppercase tracking-wide mb-1">Custom patterns <span class="normal-case text-gray-600 ml-1">(regex)</span></div>
+                        <div class="text-xs text-gray-600 mb-2">Bezeichnung (z.B. <span class="font-mono text-gray-500">VERTRAGSNR</span>) + Regex (z.B. <span class="font-mono text-gray-500">VTR-\d{6}</span>) → jeder Match wird anonymisiert</div>
+                        <template x-if="(anonCfg?.custom_patterns||[]).length > 0">
+                            <div class="space-y-1 mb-2">
+                                <template x-for="(cp, idx) in (anonCfg?.custom_patterns||[])" :key="idx">
+                                    <div class="flex items-center gap-3 text-xs bg-card-alt rounded px-2 py-1.5">
+                                        <span class="text-violet-300 font-mono w-28 shrink-0" x-text="cp.name"></span>
+                                        <span class="text-gray-400 font-mono flex-1 truncate" x-text="cp.pattern"></span>
+                                        <button @click="removeCustom(idx)" class="text-gray-600 hover:text-red-400 transition-colors shrink-0">✕</button>
+                                    </div>
+                                </template>
+                            </div>
+                        </template>
+                        <div class="flex gap-2">
+                            <input type="text" placeholder="z.B. VERTRAGSNR" x-model="newPatName"
+                                class="bg-card-alt border border-border rounded px-2 py-1 text-xs text-gray-300 w-36 font-mono">
+                            <input type="text" placeholder="z.B. VTR-\d{6}" x-model="newPatRegex"
+                                @keydown.enter="addCustom()"
+                                class="bg-card-alt border border-border rounded px-2 py-1 text-xs text-gray-300 flex-1 font-mono">
+                            <button @click="addCustom()"
+                                :disabled="!newPatName || !newPatRegex"
+                                class="px-3 py-1 rounded border text-xs bg-violet-500/10 border-violet-500/40 text-violet-300 hover:bg-violet-500/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                                Add
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </template>
+
         <!-- Agent Usage -->
         <div class="bg-surface rounded-lg border border-border overflow-hidden mb-6">
             <div class="px-4 py-3 border-b border-border flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">

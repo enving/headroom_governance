@@ -1,0 +1,48 @@
+version: '3.9'
+
+services:
+  privaterouter:
+    build:
+      context: .
+      dockerfile: Dockerfile.anonymizer
+      args:
+        http_proxy: "${DOCKER_HTTP_PROXY:-}"
+        https_proxy: "${DOCKER_HTTPS_PROXY:-}"
+        no_proxy: "localhost,127.0.0.1"
+    image: privaterouter_guardrails:latest
+    container_name: privaterouter_guardrails
+    ports:
+      - "8787:8787"
+    environment:
+      # --- Anonymizer ---
+      HEADROOM_ANON: "1"
+      HEADROOM_ANON_PATTERNS: "iban,isin,email,phone_de,phone_intl,ip4,ip6,credit_card"
+      HEADROOM_ANON_AUDIT_LOG: "/data/anon-audit.jsonl"
+      # Optional: set to require API key for /api/v1/anon/* endpoints
+      HEADROOM_API_KEY: "${HEADROOM_API_KEY:-}"
+      # NER backend (none / spacy / ollama). ollama+gemma4 erkennt deutsche
+      # Personennamen; spacy ist im Image nicht installiert. Für doc2md --enrich.
+      HEADROOM_ANON_NER: "${HEADROOM_ANON_NER:-ollama}"
+      HEADROOM_ANON_OLLAMA_URL: "${HEADROOM_ANON_OLLAMA_URL:-http://host.docker.internal:11434}"
+      HEADROOM_ANON_OLLAMA_MODEL: "${HEADROOM_ANON_OLLAMA_MODEL:-gemma4:latest}"
+      # NER-Prompt: PERSON (echte Namen) + ADDRESS (vollständige Anschriften).
+      # Einzelne Firmennamen und einzelne Orte OHNE Straße/PLZ bleiben lesbar.
+      # E-Mail/Telefon/IBAN macht ohnehin die Regex-Ebene.
+      HEADROOM_ANON_OLLAMA_SYSTEM: 'Du bist ein PII-Extraktor für deutsche und englische Texte. Gib AUSSCHLIESSLICH ein JSON-Array zurück: Objekte mit "text" (exakte Zeichenkette wie im Text) und "type". type ist "PERSON" für echte Personennamen (Vor-/Nachnamen, auch deutsche, inkl. Titel wie Dr.) oder "ADDRESS" für vollständige Postanschriften (Straße + Hausnummer und/oder PLZ + Ort). KEINE einzelnen Firmennamen, KEINE einzelnen Ortsnamen ohne Straße/PLZ, keine E-Mails/Telefon. Nichts gefunden -> []. Keine Erklärungen.'
+      # --- LLM provider keys (optional — Claude Code sends its own key in headers)
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      # --- Corporate proxy (needed for upstream health checks and LLM API calls)
+      # Set DOCKER_HTTP_PROXY/DOCKER_HTTPS_PROXY in .env if you're behind one.
+      http_proxy: "${DOCKER_HTTP_PROXY:-}"
+      https_proxy: "${DOCKER_HTTPS_PROXY:-}"
+      no_proxy: "localhost,127.0.0.1,::1,host.docker.internal,192.168.5.2"
+    volumes:
+      - privaterouter_data:/data
+    restart: unless-stopped
+    extra_hosts:
+      # Lets the container reach Ollama running on the host (Colima + Linux)
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  privaterouter_data:
